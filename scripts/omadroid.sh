@@ -16,6 +16,9 @@
 #   toggle <wifi|bt|data|airplane>   -> flip a connectivity setting
 #   config dump                      -> key=value lines (wifi_ip, max_size, mode)
 #   config set <k> <v>               -> persist a setting
+#   discover                         -> JSON {mdns, qrencode, connect[], pairing[]}
+#   pair-code IP:PORT                -> pair with the six-digit code read from stdin
+#   pair-qr                          -> JSON lines: QR matrix, then pairing progress
 #
 # Security model:
 #  * USB is the default transport. WiFi is opt-in and only used when the user
@@ -139,12 +142,24 @@ wifi_device() {
 wifi_device_at() {
   adbw devices 2>/dev/null | head -c 65536 | awk -v h="$1" 'NR>1 && $2=="device" && index($1, h ":")==1 {print $1; exit}'
 }
+# "NAME IP:PORT" lines for every mDNS service of this type on the network.
+# Asks adb first; falls back to avahi-browse for an adb built without mDNS (or
+# one that has not seen the service yet). Empty when nothing is advertised.
+mdns_services() {
+  local type="$1" out=""
+  out=$(adbw mdns services 2>/dev/null | head -c 65536 \
+    | awk -v t="$type" '$2==t {print $1, $3}')
+  if [ -z "$out" ] && command -v avahi-browse >/dev/null 2>&1; then
+    out=$(timeout 6 avahi-browse -rpt "$type" 2>/dev/null | head -c 65536 \
+      | awk -F';' '$1=="=" && $3=="IPv4" {print $4, $8 ":" $9}' | sort -u)
+  fi
+  printf '%s\n' "$out" | grep -E '^[A-Za-z0-9._-]{1,64} ([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$'
+}
 # IP:PORT advertised over mDNS by Android's Wireless debugging (random TLS port)
-# for this IP. Empty when nothing is advertised or adb was built without mDNS.
+# for this IP. Empty when nothing is advertised or no mDNS source is available.
 tls_endpoint_at() {
-  adbw mdns services 2>/dev/null | head -c 65536 \
-    | awk -v h="$1" '$2=="_adb-tls-connect._tcp" && index($3, h ":")==1 {print $3; exit}' \
-    | grep -E '^[0-9.]+:[0-9]{1,5}$'
+  mdns_services _adb-tls-connect._tcp \
+    | awk -v h="$1" 'index($2, h ":")==1 {print $2; exit}'
 }
 any_device() {
   local u w
@@ -226,7 +241,7 @@ cmd_connect() {
       if adbw connect "$target" 2>&1 | grep -qi connected; then
         wifi_status_at "$host"; return
       fi
-      printf '%s' '{"connected":"none","error":"Wireless debugging refused the connection; pair the phone first (adb pair)"}'
+      printf '%s' '{"connected":"none","needs_pairing":true,"error":"Phone found but not paired"}'
       return
     fi
     target=$(wifi_target "$ip")
@@ -394,6 +409,132 @@ cmd_devices() {
   printf '%s' "$out"
 }
 
+# ── Wireless debugging pairing (Android 11+) ─────────────────────────────────
+# JSON array of {name, endpoint} for one mDNS service type.
+services_json() {
+  local out="[" first=1 name ep
+  while read -r name ep; do
+    [ -z "$name" ] && continue
+    [ "$first" -eq 0 ] && out="$out,"
+    first=0
+    out="$out{\"name\":$(jstr "$name"),\"endpoint\":$(jstr "$ep")}"
+  done < <(mdns_services "$1")
+  printf '%s]' "$out"
+}
+
+# What the pairing guide needs to know: which mDNS source works, whether a QR
+# can be drawn, which phones have Wireless debugging on ("connect") and which
+# have a pairing screen open ("pairing").
+cmd_discover() {
+  adbw start-server >/dev/null 2>&1
+  local mdns="none" qr="false"
+  if adbw mdns check 2>/dev/null | head -c 4096 | grep -qi 'mdns daemon version'; then mdns="adb"
+  elif command -v avahi-browse >/dev/null 2>&1; then mdns="avahi"; fi
+  command -v qrencode >/dev/null 2>&1 && qr="true"
+  printf '{"mdns":%s,"qrencode":%s,"connect":%s,"pairing":%s}' \
+    "$(jstr "$mdns")" "$qr" \
+    "$(services_json _adb-tls-connect._tcp)" "$(services_json _adb-tls-pairing._tcp)"
+}
+
+# Pair with the phone's pairing service. The secret (six-digit code or QR
+# password) is fed to adb on stdin so it never shows up in a process list.
+PAIR_OUT=""
+do_pair() {
+  local ep="$1" secret="$2"
+  PAIR_OUT=$(printf '%s\n' "$secret" | timeout 30 adb pair "$ep" 2>&1 | head -c 4096 | tr -d '\r')
+  grep -q 'Successfully paired' <<< "$PAIR_OUT"
+}
+
+# After a successful pairing: connect over the phone's Wireless debugging port,
+# remember it as the WiFi phone, and print the status JSON (plus paired:true).
+# adb may connect on its own once paired, so look for that before dialling.
+after_pair() {
+  local host="$1" extra="${2:-}" target="" ep s
+  for _ in 1 2 3 4 5 6; do
+    target=$(wifi_device_at "$host")
+    [ -n "$target" ] && break
+    ep=$(tls_endpoint_at "$host")
+    [ -n "$ep" ] && adbw connect "$ep" >/dev/null 2>&1
+    target=$(wifi_device_at "$host")
+    [ -n "$target" ] && break
+    sleep 2
+  done
+  cfg_set wifi_ip "$host"
+  cfg_set mode wifi
+  if [ -z "$target" ]; then
+    printf '{%s"paired":true,"connected":"none","ip":%s,"error":"Paired, but could not connect yet — press Connect"}\n' "$extra" "$(jstr "$host")"
+    return
+  fi
+  s=$(cmd_status --serial "$target")
+  printf '{%s"paired":true,%s\n' "$extra" "${s#\{}"
+}
+
+pair_error() {
+  local extra="${1:-}" msg="Pairing failed"
+  case "$PAIR_OUT" in
+    *"Wrong password"*|*"wrong password"*) msg="Wrong pairing code — check the phone and try again" ;;
+    *"protocol fault"*|*"Unable to start pairing client"*|*"refused"*|*"failed to connect"*) msg="The phone's pairing screen is closed — open it again" ;;
+  esac
+  printf '{%s"paired":false,"connected":"none","error":%s}\n' "$extra" "$(jstr "$msg")"
+}
+
+# pair-code IP:PORT   (six-digit code on stdin)
+cmd_pair_code() {
+  local ep="${1:-}" code=""
+  valid_ip "$ep" && case "$ep" in *:*) true ;; *) false ;; esac \
+    || { printf '%s\n' '{"paired":false,"connected":"none","error":"Pairing address must be ip:port"}'; return; }
+  IFS= read -r -n 16 code || true
+  [[ "$code" =~ ^[0-9]{6}$ ]] \
+    || { printf '%s\n' '{"paired":false,"connected":"none","error":"The pairing code is six digits"}'; return; }
+  adbw start-server >/dev/null 2>&1
+  if do_pair "$ep" "$code"; then after_pair "${ep%%:*}"; else pair_error; fi
+}
+
+rand_token() { LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c "$1"; }
+
+# pair-qr: prints one JSON object per line as the pairing progresses.
+#   {"state":"qr","rows":[...]}   the QR to show, as rows of 0/1 modules
+#   {"state":"found",...}         the phone scanned it and opened its pairing port
+#   {"state":"done",...}          final result, same fields as pair-code
+#   {"state":"timeout"}           nobody scanned it in time
+# The QR carries a one-off service name and password; the phone then advertises
+# a pairing service under that name, which is how we know where to pair. Both
+# live only in this process — never on disk and never in argv.
+cmd_pair_qr() {
+  command -v qrencode >/dev/null 2>&1 \
+    || { printf '%s\n' '{"state":"done","paired":false,"connected":"none","error":"qrencode is not installed"}'; return; }
+  adbw start-server >/dev/null 2>&1
+  local name pass ascii line row col rows="" first=1
+  name="omadroid-$(rand_token 8)"
+  pass=$(rand_token 12)
+  [ ${#name} -eq 17 ] && [ ${#pass} -eq 12 ] \
+    || { printf '%s\n' '{"state":"done","paired":false,"connected":"none","error":"Could not generate a pairing secret"}'; return; }
+  # ASCII output uses two characters per module; collapse each pair to 0/1.
+  ascii=$(printf 'WIFI:T:ADB;S:%s;P:%s;;' "$name" "$pass" | qrencode --type ASCII --margin 4 --output - 2>/dev/null)
+  [ -n "$ascii" ] \
+    || { printf '%s\n' '{"state":"done","paired":false,"connected":"none","error":"Could not generate the QR code"}'; return; }
+  while IFS= read -r line; do
+    row=""
+    for ((col = 0; col < ${#line}; col += 2)); do
+      [[ ${line:col:2} == *#* ]] && row+="1" || row+="0"
+    done
+    [ "$first" -eq 0 ] && rows+=","
+    first=0
+    rows+="\"$row\""
+  done <<< "$ascii"
+  printf '{"state":"qr","rows":[%s]}\n' "$rows"
+
+  local ep="" deadline=$((SECONDS + 120))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    ep=$(mdns_services _adb-tls-pairing._tcp | awk -v n="$name" '$1==n {print $2; exit}')
+    [ -n "$ep" ] && break
+    sleep 2
+  done
+  [ -z "$ep" ] && { printf '%s\n' '{"state":"timeout"}'; return; }
+  printf '{"state":"found","endpoint":%s}\n' "$(jstr "$ep")"
+  if do_pair "$ep" "$pass"; then after_pair "${ep%%:*}" '"state":"done",'; else pair_error '"state":"done",'; fi
+}
+
 cmd_config() {
   local sub="$1"; shift
   case "$sub" in
@@ -540,5 +681,8 @@ case "${1:-status}" in
   toggles)    shift; cmd_toggles "$@" ;;
   toggle)     shift; cmd_toggle "$@" ;;
   config)     shift; cmd_config "$@" ;;
-  *)          echo '{"error":"unknown command"}'; exit 1 ;;
+  discover)   cmd_discover ;;
+  pair-code)  shift; cmd_pair_code "$@" ;;
+  pair-qr)    cmd_pair_qr ;;
+  *)         echo '{"error":"unknown command"}'; exit 1 ;;
 esac

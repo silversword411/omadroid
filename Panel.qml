@@ -50,6 +50,21 @@ Panel {
   property bool toggleBt: false
   property bool toggleData: false
   property bool toggleAirplane: false
+  // Wireless debugging pairing guide
+  property bool needsPairing: false      // phone answered but rejected our key
+  property bool pairOpen: false
+  property string pairMethod: ""         // "" | "qr" | "code"
+  property string pairState: ""          // "" | "waiting" | "found" | "pairing" | "done" | "timeout"
+  property string pairError: ""
+  property var pairQrRows: []
+  readonly property int pairQrSize: pairQrRows.length
+  property var foundConnect: []          // phones with Wireless debugging on: [{name, endpoint}]
+  property var foundPairing: []          // phones with a pairing screen open
+  property bool hasQrencode: true
+  property string mdnsKind: "adb"        // "adb" | "avahi" | "none"
+  property int discoverMisses: 0
+  property string pairManualEndpoint: ""
+  readonly property string pairEndpoint: root.foundPairing.length > 0 ? root.foundPairing[0].endpoint : root.pairManualEndpoint.trim()
   readonly property string iconFont: (root.bar && root.bar.fontFamily) ? root.bar.fontFamily : "CaskaydiaMono Nerd Font"
 
   function localPath(url) {
@@ -72,6 +87,7 @@ Panel {
   }
 
   function close() {
+    root.closePair()
     root.controller.hide()
   }
 
@@ -120,12 +136,14 @@ Panel {
     statusProc.running = true
   }
 
-  function applyStatus(text) {
+  function applyStatus(text, fromConnect) {
     if (!text) return
     root.busyConnect = false
     try {
       var s = JSON.parse(text.trim())
       root.connected = s.connected || "none"
+      if (root.connected !== "none") root.needsPairing = false
+      else if (fromConnect === true) root.needsPairing = s.needs_pairing === true
       root.battery = s.battery || ""
       root.deviceW = parseInt(s.w) || 1080
       root.deviceModel = s.model || ""
@@ -135,7 +153,8 @@ Panel {
       else if (root.connected === "wifi")
         root.statusText = "Connected (WiFi" + (s.ip ? " " + s.ip : "") + ")" + (s.model ? " — " + s.model : "")
       else
-        root.statusText = s.error ? "Not connected — " + s.error : "Not connected"
+        root.statusText = s.error ? "Not connected — " + s.error
+          : (root.needsPairing ? "Not connected — Phone found but not paired" : "Not connected")
       root.refreshPreview()
     } catch (e) {
       root.statusText = "Status error"
@@ -368,7 +387,170 @@ Panel {
     Quickshell.execDetached([root.scriptPath, "save"])
   }
 
+  // ── pairing guide (Android 11+ Wireless debugging) ─────────────────────────
+  function openPair() {
+    root.pairOpen = true
+    root.resetPairAttempt()
+    root.discoverMisses = 0
+    root.refreshDiscover()
+  }
+
+  function closePair() {
+    root.pairOpen = false
+    root.resetPairAttempt()
+  }
+
+  // Drop any attempt in flight. Stopping pair-qr also discards its one-off
+  // QR password, so a QR left on screen can never pair later.
+  function resetPairAttempt() {
+    if (pairQrProc.running) pairQrProc.running = false
+    if (pairCodeProc.running) pairCodeProc.running = false
+    root.pairMethod = ""
+    root.pairState = ""
+    root.pairError = ""
+    root.pairQrRows = []
+  }
+
+  function refreshDiscover() {
+    if (discoverProc.running) return
+    discoverProc.running = true
+  }
+
+  function applyDiscover(text) {
+    if (!text) return
+    try {
+      var s = JSON.parse(text.trim())
+      root.mdnsKind = s.mdns || "none"
+      root.hasQrencode = s.qrencode === true
+      root.foundConnect = s.connect || []
+      root.foundPairing = s.pairing || []
+      root.discoverMisses = (root.foundConnect.length + root.foundPairing.length) > 0 ? 0 : root.discoverMisses + 1
+    } catch (e) {}
+  }
+
+  function endpointHost(ep) {
+    var i = String(ep || "").lastIndexOf(":")
+    return i > 0 ? ep.substring(0, i) : String(ep || "")
+  }
+
+  function startPairQr() {
+    // A helper still exiting cannot be restarted yet; onExited starts the new one.
+    var wasRunning = pairQrProc.running
+    root.resetPairAttempt()
+    root.pairMethod = "qr"
+    root.pairState = "waiting"
+    if (wasRunning) pairQrProc.restart = true
+    else pairQrProc.running = true
+  }
+
+  function startPairCode() {
+    root.resetPairAttempt()
+    root.pairMethod = "code"
+  }
+
+  function submitPairCode(code) {
+    code = String(code || "").replace(/\s/g, "")
+    if (!/^[0-9]{6}$/.test(code)) { root.pairError = "The pairing code is six digits"; return }
+    if (!root.pairEndpoint) { root.pairError = "Open the pairing screen on the phone first"; return }
+    if (pairCodeProc.running) return
+    root.pairError = ""
+    root.pairState = "pairing"
+    pairCodeProc.secret = code
+    pairCodeProc.command = [root.scriptPath, "pair-code", root.pairEndpoint]
+    pairCodeProc.running = true
+  }
+
+  function onPairQrLine(line) {
+    if (root.pairMethod !== "qr" || !line) return
+    try {
+      var s = JSON.parse(line)
+      if (s.state === "qr") root.pairQrRows = s.rows || []
+      else if (s.state === "found") root.pairState = "pairing"
+      else if (s.state === "timeout") { root.pairState = "timeout"; root.pairQrRows = [] }
+      else if (s.state === "done") root.applyPairResult(s)
+    } catch (e) {}
+  }
+
+  function applyPairResult(s) {
+    if (s.paired === true) {
+      root.pairState = "done"
+      root.pairError = s.connected === "wifi" ? "" : (s.error || "")
+      root.pairQrRows = []
+      root.needsPairing = false
+      root.mode = "wifi"
+      if (s.ip) { root.wifiIp = s.ip; if (ipField) ipField.text = s.ip }
+      root.selectedSerial = ""
+      root.refreshDevices()
+      root.refreshStatus()
+    } else {
+      root.pairState = ""
+      root.pairError = s.error || "Pairing failed"
+      root.pairQrRows = []
+      if (root.pairMethod === "qr") root.pairMethod = ""
+    }
+  }
+
   // ── processes (output is read from each process' stdout via StdioCollector) ──
+  Process {
+    id: discoverProc
+    command: [root.scriptPath, "discover"]
+    stdout: StdioCollector { onStreamFinished: root.applyDiscover(this.text) }
+  }
+
+  // One long-lived helper per QR: it prints the QR, waits for the phone to
+  // scan it, pairs, and reports each step as a JSON line.
+  Process {
+    id: pairQrProc
+    property bool restart: false
+    command: [root.scriptPath, "pair-qr"]
+    stdout: SplitParser { onRead: function(line) { root.onPairQrLine(line) } }
+    onExited: {
+      if (restart) {
+        restart = false
+        if (root.pairOpen && root.pairMethod === "qr" && root.pairState === "waiting") running = true
+        return
+      }
+      // Safety net: the helper died without reporting a result. Deferred so
+      // a last line still in the pipe is handled first.
+      Qt.callLater(function() {
+        if (pairQrProc.running || root.pairMethod !== "qr") return
+        if (root.pairState === "waiting" || root.pairState === "pairing")
+          root.applyPairResult({ paired: false, error: "Pairing stopped unexpectedly" })
+      })
+    }
+  }
+
+  // The six-digit code goes over stdin, never argv.
+  Process {
+    id: pairCodeProc
+    property string secret: ""
+    stdinEnabled: true
+    onStarted: {
+      write(secret + "\n")
+      secret = ""
+    }
+    stdout: StdioCollector {
+      onStreamFinished: {
+        if (root.pairMethod !== "code") return
+        if (!this.text) {
+          // The helper exited without a result; do not stay on "Pairing…".
+          if (root.pairState === "pairing") { root.pairState = ""; root.pairError = "Pairing failed" }
+          return
+        }
+        try { root.applyPairResult(JSON.parse(this.text.trim())) }
+        catch (e) { root.pairState = ""; root.pairError = "Pairing failed" }
+      }
+    }
+  }
+
+  Timer {
+    id: discoverTimer
+    interval: 2000
+    repeat: true
+    running: root.opened && root.pairOpen && root.pairState !== "done"
+    onTriggered: root.refreshDiscover()
+  }
+
   Process {
     id: statusProc
     stdout: StdioCollector { onStreamFinished: root.applyStatus(this.text) }
@@ -376,7 +558,7 @@ Panel {
 
   Process {
     id: connectProc
-    stdout: StdioCollector { onStreamFinished: root.applyStatus(this.text) }
+    stdout: StdioCollector { onStreamFinished: root.applyStatus(this.text, true) }
     // Safety net: a failing helper may exit without usable stdout.
     onExited: root.busyConnect = false
   }
@@ -450,6 +632,68 @@ Panel {
     running: root.opened
     triggeredOnStart: true
     onTriggered: root.refreshSysinfo()
+  }
+
+  // ── pairing guide text styles ───────────────────────────────────────────────
+  component GuideStep: Row {
+    property string number: ""
+    property alias text: stepLabel.text
+    width: parent ? parent.width : 0
+    spacing: Style.space(8)
+    Text {
+      id: stepNumber
+      text: parent.number
+      color: root.fg()
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+      font.bold: true
+      textFormat: Text.PlainText
+    }
+    Text {
+      id: stepLabel
+      width: parent.width - stepNumber.width - parent.spacing
+      color: root.fg()
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+      textFormat: Text.PlainText
+      wrapMode: Text.WordWrap
+    }
+  }
+
+  component GuideNote: Text {
+    width: parent ? parent.width : 0
+    color: Util.alpha(root.fg(), 0.65)
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+    textFormat: Text.PlainText
+    wrapMode: Text.WordWrap
+  }
+
+  // One status line: green tick when ok, red when warn, dim otherwise.
+  component GuideStatus: Row {
+    property bool ok: false
+    property bool warn: false
+    property alias text: statusLabel.text
+    readonly property color tint: ok ? "#30a46c" : (warn ? "#e5484d" : Util.alpha(root.fg(), 0.75))
+    width: parent ? parent.width : 0
+    spacing: Style.space(6)
+    Text {
+      id: statusGlyph
+      text: parent.ok ? "" : (parent.warn ? "" : "")
+      color: parent.tint
+      font.family: root.iconFont
+      font.pixelSize: Style.font.caption
+      textFormat: Text.PlainText
+    }
+    Text {
+      id: statusLabel
+      width: parent.width - statusGlyph.width - parent.spacing
+      color: parent.tint
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+      textFormat: Text.PlainText
+      wrapMode: Text.WordWrap
+    }
   }
 
   // ── UI ───────────────────────────────────────────────────────────────────────
@@ -1101,9 +1345,29 @@ Panel {
               width: parent.width - modePill.width - parent.spacing
               height: modePill.height
               anchors.verticalCenter: parent.verticalCenter
+              Button {
+                id: pairBtn
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                visible: root.mode === "wifi"
+                text: "Pair phone…"
+                tooltipText: "Pair over Wireless debugging (QR code or pairing code)"
+                bordered: true
+                selected: root.pairOpen || root.needsPairing
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                verticalPadding: Style.spacing.xs
+                onClicked: root.pairOpen ? root.closePair() : root.openPair()
+              }
               TextField {
                 id: ipField
-                anchors.fill: parent
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: pairBtn.left
+                anchors.rightMargin: Style.space(8)
                 visible: root.mode === "wifi"
                 foreground: root.fg()
                 placeholderText: "192.168.1.x"
@@ -1132,14 +1396,242 @@ Panel {
         // Device picker (chips wrap; selecting one aligns the mode)
 
         Text {
-          visible: root.devices.count === 0 && root.connected === "none"
+          visible: root.devices.count === 0 && root.connected === "none" && !root.pairOpen
           width: parent.width
-          text: "No device detected — plug the phone in over USB, or switch to WiFi and enter its IP."
+          text: root.needsPairing
+            ? "The phone is on the network but does not trust this computer (any more). Click Pair phone… to set it up."
+            : "No device detected — plug the phone in over USB, or switch to WiFi and click Pair phone…"
           color: Util.alpha(root.fg(), 0.6)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
+        }
+
+        // ── PAIR PHONE (guided Wireless debugging pairing) ─────────────
+        Item {
+          width: parent.width
+          height: root.pairOpen ? pairCard.height : 0
+          visible: height > 0
+          clip: true
+          Behavior on height { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+
+          Rectangle {
+            id: pairCard
+            width: parent.width
+            height: pairCol.implicitHeight + Style.space(24)
+            color: Util.alpha(root.fg(), 0.06)
+            radius: Style.cornerRadius
+            border.color: Util.alpha(root.fg(), 0.18)
+            border.width: 1
+
+            Column {
+              id: pairCol
+              x: Style.space(12)
+              y: Style.space(12)
+              width: parent.width - Style.space(24)
+              spacing: Style.space(8)
+
+              Item {
+                width: parent.width
+                height: pairClose.height
+                PanelSectionHeader {
+                  text: "PAIR PHONE"
+                  foreground: root.fg()
+                  fontFamily: Style.font.family
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                PanelActionButton {
+                  id: pairClose
+                  anchors.right: parent.right
+                  iconText: ""
+                  tooltipText: "Close"
+                  fontFamily: root.iconFont
+                  foreground: root.fg()
+                  size: Style.space(24)
+                  onClicked: root.closePair()
+                }
+              }
+
+              // Step 1 — switch Wireless debugging on
+              GuideStep {
+                visible: root.pairState !== "done"
+                number: "1"
+                text: "On the phone open Settings → System → Developer options → Wireless debugging and switch it on."
+              }
+              GuideNote {
+                visible: root.pairState !== "done"
+                text: "No Developer options? Settings → About phone, then tap Build number seven times. The phone must be on the same Wi-Fi as this computer."
+              }
+              GuideStatus {
+                visible: root.pairState !== "done"
+                ok: root.foundConnect.length + root.foundPairing.length > 0
+                warn: !ok && (root.mdnsKind === "none" || root.discoverMisses >= 5)
+                text: ok
+                  ? "Phone found on the network (" + root.endpointHost((root.foundConnect[0] || root.foundPairing[0]).endpoint) + ")"
+                  : (root.mdnsKind === "none"
+                    ? "This computer cannot look for phones (adb has no mDNS and avahi is missing). Use the pairing code and type the address shown on the phone."
+                    : (root.discoverMisses >= 5
+                      ? "No phone found yet. Check Wireless debugging is on and both devices share a Wi-Fi network; guest networks usually block discovery."
+                      : "Looking for the phone…"))
+              }
+
+              // Step 2 — choose how to pair
+              GuideStep {
+                visible: root.pairState !== "done"
+                number: "2"
+                text: "Choose how to pair:"
+              }
+              Row {
+                visible: root.pairState !== "done"
+                width: parent.width
+                spacing: Style.space(8)
+                Button {
+                  width: (parent.width - parent.spacing) / 2
+                  text: "Scan QR code"
+                  tooltipText: root.hasQrencode ? "Show a QR code for the phone to scan" : "Needs the qrencode package"
+                  bordered: true
+                  selected: root.pairMethod === "qr"
+                  opacity: root.hasQrencode ? 1.0 : 0.45
+                  foreground: root.fg()
+                  background: "transparent"
+                  fontSize: Style.font.bodySmall
+                  onClicked: if (root.hasQrencode) root.startPairQr()
+                }
+                Button {
+                  width: (parent.width - parent.spacing) / 2
+                  text: "Enter pairing code"
+                  tooltipText: "Type the six-digit code shown on the phone"
+                  bordered: true
+                  selected: root.pairMethod === "code"
+                  foreground: root.fg()
+                  background: "transparent"
+                  fontSize: Style.font.bodySmall
+                  onClicked: { root.startPairCode(); pairCodeField.text = ""; pairCodeField.forceActiveFocus() }
+                }
+              }
+
+              // QR code
+              GuideNote {
+                visible: root.pairMethod === "qr" && root.pairState !== "done"
+                text: "On the Wireless debugging screen tap “Pair device with QR code” and point the camera at this code."
+              }
+              // Every module is an integer-sized rectangle so the code stays
+              // crisp; the quiet zone is part of the matrix.
+              Rectangle {
+                id: pairQrCanvas
+                readonly property int moduleSize: root.pairQrSize > 0
+                  ? Math.max(3, Math.floor(Style.space(220) / root.pairQrSize)) : 0
+                visible: root.pairMethod === "qr" && root.pairQrSize > 0 && root.pairState !== "done"
+                width: root.pairQrSize * moduleSize
+                height: width
+                color: "white"
+                radius: Style.cornerRadius
+                anchors.horizontalCenter: parent.horizontalCenter
+                Grid {
+                  anchors.fill: parent
+                  columns: root.pairQrSize
+                  LayoutMirroring.enabled: false
+                  Repeater {
+                    model: root.pairQrSize * root.pairQrSize
+                    Rectangle {
+                      required property int index
+                      width: pairQrCanvas.moduleSize
+                      height: pairQrCanvas.moduleSize
+                      color: String(root.pairQrRows[Math.floor(index / root.pairQrSize)] || "").charAt(index % root.pairQrSize) === "1" ? "#111111" : "transparent"
+                    }
+                  }
+                }
+              }
+              GuideStatus {
+                visible: root.pairMethod === "qr" && root.pairState !== "done" && root.pairState !== ""
+                warn: root.pairState === "timeout"
+                text: root.pairState === "pairing" ? "The phone scanned it — pairing…"
+                  : (root.pairState === "timeout" ? "Nobody scanned the code within two minutes."
+                    : "Waiting for the phone to scan…")
+              }
+              Button {
+                visible: root.pairMethod === "qr" && root.pairState === "timeout"
+                text: "Show a new code"
+                bordered: true
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                onClicked: root.startPairQr()
+              }
+
+              // Pairing code
+              GuideNote {
+                visible: root.pairMethod === "code" && root.pairState !== "done"
+                text: "On the Wireless debugging screen tap “Pair device with pairing code” and keep that screen open."
+              }
+              GuideStatus {
+                visible: root.pairMethod === "code" && root.pairState !== "done"
+                ok: root.foundPairing.length > 0
+                text: ok ? "Pairing screen found (" + root.foundPairing[0].endpoint + ")"
+                  : "Waiting for the phone's pairing screen… or type its “IP address & Port” below."
+              }
+              TextField {
+                visible: root.pairMethod === "code" && root.pairState !== "done" && root.foundPairing.length === 0
+                width: parent.width
+                foreground: root.fg()
+                placeholderText: "IP address & Port from the phone, e.g. 192.168.1.20:37123"
+                text: root.pairManualEndpoint
+                onTextChanged: root.pairManualEndpoint = text
+              }
+              Row {
+                visible: root.pairMethod === "code" && root.pairState !== "done"
+                width: parent.width
+                spacing: Style.space(8)
+                TextField {
+                  id: pairCodeField
+                  width: parent.width - pairGo.width - parent.spacing
+                  foreground: root.fg()
+                  placeholderText: "Six-digit code"
+                  maximumLength: 8
+                  inputMethodHints: Qt.ImhDigitsOnly
+                  onAccepted: root.submitPairCode(text)
+                }
+                Button {
+                  id: pairGo
+                  text: root.pairState === "pairing" ? "Pairing…" : "Pair"
+                  bordered: true
+                  opacity: root.pairState === "pairing" ? 0.55 : 1.0
+                  foreground: root.fg()
+                  background: "transparent"
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.submitPairCode(pairCodeField.text)
+                }
+              }
+
+              GuideStatus {
+                visible: root.pairError !== "" && root.pairState !== "done"
+                warn: true
+                text: root.pairError
+              }
+
+              // Step 3 — done
+              GuideStatus {
+                visible: root.pairState === "done"
+                ok: root.pairError === ""
+                warn: root.pairError !== ""
+                text: root.pairError === "" ? "Paired and connected." : root.pairError
+              }
+              GuideNote {
+                visible: root.pairState === "done"
+                text: "Tip: in Developer options switch on “Disable adb authorization timeout”. Otherwise the phone forgets this computer after a week without a connection. Android also turns Wireless debugging off after a reboot or when it leaves this Wi-Fi."
+              }
+              Button {
+                visible: root.pairState === "done"
+                text: "Done"
+                bordered: true
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                onClicked: root.closePair()
+              }
+            }
+          }
         }
 
 

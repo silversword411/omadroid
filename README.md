@@ -62,6 +62,10 @@ The last used WiFi IP and mode are remembered between sessions.
   via the fsynced helper). Disconnect kills exactly that child — after verifying
   `/proc/<pid>/comm` is `scrcpy` — instead of a blind `pkill -x scrcpy` that could
   hit unrelated instances.
+- **Pairing secrets stay out of sight.** The six-digit pairing code and the
+  one-off QR password are passed to `adb pair` on stdin, never as command-line
+  arguments, and are never written to disk. A QR code that is closed or times
+  out (two minutes) can no longer pair.
 - **Input validation.** Device serials, WiFi IPs, ports, key names and swipe
   coordinates are validated against strict formats before being passed to `adb`.
   Device-supplied strings (model, SSID, RSSI, …) are length-capped and JSON-escaped.
@@ -92,16 +96,24 @@ The last used WiFi IP and mode are remembered between sessions.
   change between sessions. If it changes, just update the IP field in the panel.
 
 *Wireless debugging (Android 11+, recommended):*
-- Pair once: on the phone open Developer options → Wireless debugging →
-  **Pair device with pairing code**, then on the computer run
-  `adb pair <ip>:<pairing port> <code>` with the port and code shown there.
-- Enter the phone IP in the panel and click **Connect**. The phone advertises
-  its current debugging port over mDNS and the plugin connects to it, so you
-  never need to type the port (it changes every time Wireless debugging is
-  switched on). Needs an `adb` built with mDNS support (`adb mdns check`);
-  if yours lacks it, type `ip:port` from the Wireless debugging screen instead.
-- To stop the phone forgetting the pairing after a week without contact,
-  enable Developer options → **Disable adb authorization timeout**.
+- Pair once from the panel: pick **WiFi**, click **Pair phone…** and follow
+  the three steps. You can either scan a **QR code** with the phone
+  (Wireless debugging → *Pair device with QR code*) or type the six-digit
+  **pairing code** it shows (*Pair device with pairing code*). The panel finds
+  the phone and its pairing port by itself, connects when pairing succeeds,
+  and remembers the phone's IP. No USB cable and no terminal needed.
+- Afterwards just click **Connect**. The phone advertises its current
+  debugging port over mDNS and the plugin connects to it, so you never need
+  to type the port (it changes every time Wireless debugging is switched on).
+- Discovery uses `adb`'s own mDNS (`adb mdns check`) and falls back to
+  `avahi-browse`. It needs a network that lets devices see each other: guest
+  and "client isolation" Wi-Fi networks block it. In that case use the pairing
+  code and type the *IP address & Port* from the phone's pairing screen into
+  the guide, and put `ip:port` in the WiFi IP field to connect.
+- The QR option needs `qrencode` (part of the Omarchy base install).
+- If the panel says **Phone found but not paired**, the phone has forgotten
+  this computer: pair again. To stop that happening after a week without
+  contact, enable Developer options → **Disable adb authorization timeout**.
 
 *Classic ADB over TCP (any Android, less secure):*
 - For the **first** WiFi connection, keep the phone plugged in over USB: the
@@ -173,6 +185,8 @@ that starts Omarchy to tune it. Pick any free key combo — change
 
 - **USB by default, WiFi optional** (remembers the last WiFi IP and mode).
 - **Auto-connect over WiFi** when you open the panel and an IP is known.
+- **Guided Wireless debugging pairing** by QR code or six-digit code, with
+  step-by-step instructions for the phone.
 - **Connecting… feedback**: the morphing Connect button pulses while
   ADB is working.
 - **Multiple devices**: if several phones are detected, click the USB
@@ -216,9 +230,9 @@ Settings (WiFi IP, max size, mode) are persisted to
 - Check the IP is correct and the phone is on the **same network** as the PC.
 - Wireless debugging: make sure it is switched on (Android turns it off on
   reboot and when leaving the Wi-Fi network), check the phone shows up in
-  `adb mdns services`, and if the status says "pair the phone first" re-run
-  `adb pair` — the phone drops the pairing after 7 days without contact unless
-  the authorization timeout is disabled.
+  `adb mdns services`, and if the status says "Phone found but not paired"
+  click **Pair phone…** — the phone drops the pairing after 7 days without
+  contact unless the authorization timeout is disabled.
 - Classic TCP: the **first** connection must happen while the phone is plugged
   in over USB (the plugin runs `adb tcpip 5555` through the USB link). Manually
   verify with: `adb connect <ip>:5555`.
