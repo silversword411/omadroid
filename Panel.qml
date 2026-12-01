@@ -108,6 +108,13 @@ Panel {
     return root.glowColor()
   }
 
+  // Network devices are listed as ip:port, or under their mDNS service name
+  // when adb connected to a paired phone on its own.
+  function isNetSerial(serial) {
+    var s = String(serial || "")
+    return s.indexOf(":") >= 0 || /\._tcp$/.test(s)
+  }
+
   function selectedDeviceLabel() {
     if (root.selectedSerial) {
       for (var i = 0; i < root.devices.count; i++) {
@@ -308,7 +315,7 @@ Panel {
   function selectDevice(serial, fromUser) {
     root.selectedSerial = serial
     if (fromUser === true && serial) {
-      var want = (serial.indexOf(":") >= 0) ? "wifi" : "usb"
+      var want = root.isNetSerial(serial) ? "wifi" : "usb"
       if (root.mode !== want) {
         root.mode = want
         root.saveConfig()
@@ -356,12 +363,12 @@ Panel {
     root.mode = m
     var wantWifi = (m === "wifi")
     // keep the current selection only if its transport matches the new mode
-    var keep = root.selectedSerial && ((root.selectedSerial.indexOf(":") >= 0) === wantWifi)
+    var keep = root.selectedSerial && (root.isNetSerial(root.selectedSerial) === wantWifi)
     if (!keep) {
       var chosen = ""
       for (var i = 0; i < root.devices.count; i++) {
         var d = root.devices.get(i)
-        if ((d.serial.indexOf(":") >= 0) === wantWifi) { chosen = d.serial; break }
+        if (root.isNetSerial(d.serial) === wantWifi) { chosen = d.serial; break }
       }
       root.selectedSerial = chosen
     }

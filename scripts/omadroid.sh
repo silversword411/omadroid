@@ -95,8 +95,8 @@ valid_ip() {
 # IP or IP:PORT -> IP:PORT, adding the classic ADB port only when none was given.
 wifi_target() {
   case "$1" in
-    *:*) printf '%s' "$1" ;;
-    *)   printf '%s:%s' "$1" "$ADB_PORT" ;;
+    *:*|*._tcp) printf '%s' "$1" ;;
+    *)          printf '%s:%s' "$1" "$ADB_PORT" ;;
   esac
 }
 
@@ -132,15 +132,41 @@ cfg_set() {
 }
 
 # ── device detection ────────────────────────────────────────────────────────────
+# A network device shows up either as ip:port (after `adb connect`) or, when
+# adb's own mDNS auto-connect picked up a paired phone, under its service name
+# "adb-SERIAL-xxxx._adb-tls-connect._tcp". Everything else is USB.
+is_net_serial() { case "$1" in *:*|*._tcp) return 0 ;; esac; return 1; }
+connected_serials() {
+  adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device" {print $1}' | grep -E '^[A-Za-z0-9._:/-]+$'
+}
+# IP address behind a network serial. A service name carries no address, and
+# mDNS stops answering for a phone that is already connected, so ask the phone.
+net_host() {
+  case "$1" in
+    *._tcp)
+      # </dev/null: adb shell would otherwise eat the stdin of a caller's read loop.
+      adbw -s "$1" shell ip -4 -o addr show scope global 2>/dev/null </dev/null | head -c 4096 | tr -d '\r' \
+        | awk '{sub(/\/.*/, "", $4); if ($2 ~ /^wlan/) {print $4; f=1; exit} if (!a) a=$4} END {if (!f && a) print a}' \
+        | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' ;;
+    *:*) printf '%s' "${1%:*}" ;;
+  esac
+}
 usb_device() {
-  adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"' | grep -v ':' | awk '{print $1}' | grep -E '^[A-Za-z0-9._:/-]+$' | head -1
+  connected_serials | grep -v -E ':|\._tcp$' | head -1
 }
 wifi_device() {
-  adbw devices 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"' | grep ':' | awk '{print $1}' | grep -E '^[A-Za-z0-9._:/-]+$' | head -1
+  local all; all=$(connected_serials)
+  { grep ':' <<< "$all"; grep -E '\._tcp$' <<< "$all"; } | head -1
 }
-# Serial of the connected WiFi device at this IP, whatever port it uses.
+# Serial of the connected WiFi device at this IP, whatever port or name it uses.
 wifi_device_at() {
-  adbw devices 2>/dev/null | head -c 65536 | awk -v h="$1" 'NR>1 && $2=="device" && index($1, h ":")==1 {print $1; exit}'
+  local s all
+  all=$(connected_serials)
+  s=$(awk -v h="$1" 'index($1, h ":")==1 {print $1; exit}' <<< "$all")
+  [ -n "$s" ] && { printf '%s' "$s"; return; }
+  while read -r s; do
+    case "$s" in *._tcp) [ "$(net_host "$s")" = "$1" ] && { printf '%s' "$s"; return; } ;; esac
+  done <<< "$all"
 }
 # "NAME IP:PORT" lines for every mDNS service of this type on the network.
 # Asks adb first; falls back to avahi-browse for an adb built without mDNS (or
@@ -201,8 +227,12 @@ cmd_status() {
   local target="$serial"
   [ -z "$target" ] && target=$(any_device)
   [ -z "$target" ] && { printf '%s' '{"connected":"none","ip":"","model":"","battery":""}'; return; }
-  local transport="usb"; case "$target" in *:*) transport="wifi";; esac
-  local ip="$target"; [ "$transport" = "wifi" ] && ip="${target%:*}"
+  local transport="usb" ip="$target" host
+  if is_net_serial "$target"; then
+    transport="wifi"
+    host=$(net_host "$target")
+    [ -n "$host" ] && ip="$host"
+  fi
   emit_status_json "$transport" "$ip" "$target"
 }
 
@@ -390,15 +420,18 @@ cmd_open() {
 
 cmd_devices() {
   adbw start-server >/dev/null 2>&1
-  local raw out="[" first=1 line serial transport model
+  local raw out="[" first=1 line serial transport model host
   raw=$(adbw devices -l 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"')
   while read -r line; do
     [ -z "$line" ] && continue
     serial=$(printf '%s' "$line" | awk '{print $1}')
     valid_serial "$serial" || continue
-    case "$serial" in
-      *:*) transport="wifi" ;;
-      *)   transport="usb" ;;
+    transport="usb"; is_net_serial "$serial" && transport="wifi"
+    # The same phone can be listed twice: once as ip:port and once under its
+    # mDNS service name. Keep the ip:port entry.
+    case "$serial" in *._tcp)
+      host=$(net_host "$serial")
+      [ -n "$host" ] && awk -v h="$host" 'index($1, h ":")==1 {f=1} END {exit !f}' <<< "$raw" && continue ;;
     esac
     model=$(printf '%s' "$line" | grep -oE 'model:[^ ]+' | head -1 | sed 's/model://')
     [ "$first" -eq 0 ] && out="$out,"
