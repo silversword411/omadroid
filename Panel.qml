@@ -32,6 +32,15 @@ Panel {
   readonly property string previewPath: runtimeDir + "/omadroid-preview.png"
   property string selectedSerial: ""     // empty = auto (first device)
   property ListModel devices: ListModel {}
+  // Network devices: connected ones plus everything advertised over mDNS.
+  property var netDevices: []            // [{serial, endpoint, host, name, connected, secure}]
+  property string netJson: ""
+  property string netError: ""
+  property bool netOpen: false           // device list expanded
+  property string busyEndpoint: ""       // endpoint being connected to from the list
+  property string freshSerial: ""        // just connected; may not be in the device list yet
+  property bool restorePending: false    // re-select the remembered WiFi device once after opening
+  property bool configLoaded: false
   property int previewRotation: 0
   property bool previewExpanded: false
   property int deviceW: 1080
@@ -78,8 +87,13 @@ Panel {
 
   function open() {
     root.controller.show()
+    root.netError = ""
+    root.netOpen = false
+    root.configLoaded = false
+    root.restorePending = true
     root.loadConfig()
     root.refreshDevices()
+    root.refreshNet()
     if (root.mode === "wifi" && root.wifiIp && root.connected === "none") root.doConnect()
     root.refreshStatus()
     root.refreshSysinfo()
@@ -135,7 +149,18 @@ Panel {
   }
 
   // ── actions ────────────────────────────────────────────────────────────────
+  // Nothing selected for this transport: say so instead of letting the helper
+  // fall back to whichever device it finds on the other one.
+  function showNoDevice() {
+    root.connected = "none"
+    root.statusText = root.mode === "usb" ? "No USB device connected" : "No WiFi device connected"
+    root.battery = ""
+    root.deviceModel = ""
+    root.previewSource = ""
+  }
+
   function refreshStatus() {
+    if (!root.selectedSerial) { if (!root.busyConnect) root.showNoDevice(); return }
     if (statusProc.running) return
     var args = [root.scriptPath, "status"]
     if (root.selectedSerial) args.push("--serial", root.selectedSerial)
@@ -148,9 +173,17 @@ Panel {
     root.busyConnect = false
     try {
       var s = JSON.parse(text.trim())
+      if (fromConnect !== true && !root.selectedSerial) { root.showNoDevice(); return }
       root.connected = s.connected || "none"
       if (root.connected !== "none") root.needsPairing = false
       else if (fromConnect === true) root.needsPairing = s.needs_pairing === true
+      if (fromConnect === true && root.mode === "wifi" && root.connected === "wifi" && s.serial) {
+        root.restorePending = false
+        root.selectedSerial = s.serial
+        root.freshSerial = s.serial
+        root.refreshDevices()
+        root.refreshNet()
+      }
       root.battery = s.battery || ""
       root.deviceW = parseInt(s.w) || 1080
       root.deviceModel = s.model || ""
@@ -170,6 +203,8 @@ Panel {
 
   function doConnect() {
     root.saveConfig()
+    // USB needs no connecting: the device is there or it is not.
+    if (root.mode === "usb") { root.refreshDevices(); root.refreshStatus(); return }
     if (connectProc.running) return
     root.busyConnect = true
     root.statusText = "Connecting…"
@@ -203,7 +238,10 @@ Panel {
   }
 
   function doDisconnect() {
-    Quickshell.execDetached([root.scriptPath, "disconnect"])
+    var args = [root.scriptPath, "disconnect"]
+    if (root.selectedSerial) args.push("--serial", root.selectedSerial)
+    Quickshell.execDetached(args)
+    root.restorePending = false
     root.connected = "none"
     root.statusText = "Not connected"
     root.battery = ""
@@ -294,16 +332,21 @@ Panel {
       root.devices.clear()
       for (var i = 0; i < arr.length; i++)
         root.devices.append({ serial: arr[i].serial, transport: arr[i].transport, name: arr[i].name || "" })
-      if (root.devices.count > 0) {
-        var found = false
-        if (root.selectedSerial) {
-          for (var j = 0; j < root.devices.count; j++) {
-            if (root.devices.get(j).serial === root.selectedSerial) { found = true; break }
-          }
-        }
-        if (!found) root.selectDevice(root.devices.get(0).serial, false)
-      } else {
-        root.selectedSerial = ""
+      var wantWifi = root.mode === "wifi"
+      var found = false, first = ""
+      for (var j = 0; j < root.devices.count; j++) {
+        var d = root.devices.get(j)
+        if ((d.transport === "wifi") !== wantWifi) continue
+        if (first === "") first = d.serial
+        if (d.serial === root.selectedSerial) { found = true; break }
+      }
+      if (found) {
+        if (root.selectedSerial === root.freshSerial) root.freshSerial = ""
+      } else if (root.selectedSerial !== "" && root.selectedSerial === root.freshSerial) {
+        // Connected a moment ago; this list was read before that. Keep it one round.
+        root.freshSerial = ""
+      } else if (first !== root.selectedSerial) {
+        root.selectDevice(first, false)
       }
     } catch (e) {
       root.devices.clear()
@@ -327,12 +370,134 @@ Panel {
   }
 
   function cycleDevice() {
-    if (root.devices.count < 2) return
-    var idx = -1
+    var list = [], idx = -1
     for (var i = 0; i < root.devices.count; i++) {
-      if (root.devices.get(i).serial === root.selectedSerial) { idx = i; break }
+      var d = root.devices.get(i)
+      if ((d.transport === "wifi") !== (root.mode === "wifi")) continue
+      if (d.serial === root.selectedSerial) idx = list.length
+      list.push(d.serial)
     }
-    root.selectDevice(root.devices.get((idx + 1) % root.devices.count).serial, true)
+    if (list.length < 2) return
+    root.selectDevice(list[(idx + 1) % list.length], true)
+  }
+
+  // ── network device list ─────────────────────────────────────────────────────
+  function refreshNet() {
+    if (netProc.running) return
+    netProc.running = true
+  }
+
+  function applyNet(text) {
+    if (!text) return
+    text = text.trim()
+    // Only swap the model when something changed, so rows are not rebuilt
+    // under the pointer every few seconds.
+    if (text !== root.netJson) {
+      try { root.netDevices = JSON.parse(text) } catch (e) { return }
+      root.netJson = text
+    }
+    root.restoreSelection()
+  }
+
+  // Once per opening: go back to the WiFi device used last, if it is connected.
+  function restoreSelection() {
+    if (!root.restorePending || !root.configLoaded || root.netJson === "") return
+    root.restorePending = false
+    if (root.mode !== "wifi" || !root.wifiIp) return
+    var host = root.endpointHost(root.wifiIp)
+    for (var i = 0; i < root.netDevices.length; i++) {
+      var d = root.netDevices[i]
+      if (d.connected && d.serial && d.host === host) {
+        if (d.serial !== root.selectedSerial) root.selectDevice(d.serial, false)
+        return
+      }
+    }
+  }
+
+  // Tap on a row: a connected device becomes the active one, any other is
+  // connected to first.
+  function pickNet(d) {
+    root.restorePending = false
+    root.netError = ""
+    if (d.connected && d.serial) {
+      root.mode = "wifi"
+      root.wifiIp = d.secure ? (d.host || d.endpoint) : d.endpoint
+      root.selectDevice(d.serial, false)
+      root.saveConfig()
+      root.netOpen = false
+      return
+    }
+    root.connectEndpoint(d.endpoint)
+  }
+
+  function connectEndpoint(ep) {
+    if (netConnectProc.running) return
+    root.busyEndpoint = ep
+    netConnectProc.command = [root.scriptPath, "connect-net", ep]
+    netConnectProc.running = true
+  }
+
+  function applyNetConnect(text) {
+    root.busyEndpoint = ""
+    try {
+      var s = JSON.parse(String(text || "").trim())
+      if (s.connected === "wifi" && s.serial) {
+        root.mode = "wifi"
+        if (s.saved_ip) root.wifiIp = s.saved_ip
+        root.selectedSerial = s.serial
+        root.freshSerial = s.serial
+        root.applyStatus(text)
+        root.refreshDevices()
+        root.refreshNet()
+        root.refreshToggles()
+        root.refreshSysinfo()
+        root.netOpen = false
+        return
+      }
+      root.netError = s.error || "Could not connect"
+      if (s.needs_pairing === true) {
+        root.needsPairing = true
+        if (!root.pairOpen) root.openPair()
+      }
+    } catch (e) {
+      root.netError = "Could not connect"
+    }
+  }
+
+  // Typed address: with a port it is dialled as given; a bare IP goes through
+  // the usual lookup (Wireless debugging port over mDNS, else the classic port).
+  function connectAddress(text) {
+    var a = String(text || "").trim()
+    if (!a) return
+    root.restorePending = false
+    root.netError = ""
+    if (a.indexOf(":") >= 0) { root.connectEndpoint(a); return }
+    root.wifiIp = a
+    root.doConnect()
+  }
+
+  // Text of the button that opens the list: the active device and how many
+  // devices are on the network.
+  function netButtonText() {
+    var n = root.netDevices.length, name = ""
+    for (var i = 0; i < n; i++) {
+      var d = root.netDevices[i]
+      if (d.connected && d.serial !== "" && d.serial === root.selectedSerial) { name = root.netLabel(d); break }
+    }
+    // Each monitor's panel keeps its own list; until its first answer is in,
+    // do not claim there is nothing.
+    if (root.netJson === "") return "Looking for devices…"
+    return name !== "" ? name : (n === 0 ? "No devices found" : "Choose device")
+  }
+
+  function netLabel(d) {
+    return String(d.name || d.endpoint).replace(/_/g, " ")
+  }
+
+  function netStateText(d) {
+    var t = (root.busyEndpoint !== "" && root.busyEndpoint === d.endpoint) ? "connecting…"
+      : (d.connected ? "connected" : "tap to connect")
+    return d.secure ? t : t + " · unencrypted"
   }
 
   function loadConfig() {
@@ -347,10 +512,12 @@ Panel {
       var kv = lines[i].split("=")
       if (kv.length < 2) continue
       var k = kv[0].trim(), v = kv[1].trim()
-      if (k === "wifi_ip") { root.wifiIp = v; if (ipField) ipField.text = v }
+      if (k === "wifi_ip") { root.wifiIp = v }
       else if (k === "max_size") { root.maxSize = parseInt(v) || 1080 }
       else if (k === "mode") { root.mode = (v === "wifi") ? "wifi" : "usb" }
     }
+    root.configLoaded = true
+    root.restoreSelection()
   }
 
   function saveConfig() {
@@ -361,6 +528,10 @@ Panel {
 
   function setMode(m) {
     root.mode = m
+    root.restorePending = false
+    root.netOpen = false
+    root.netError = ""
+    if (m === "wifi") root.refreshNet()
     var wantWifi = (m === "wifi")
     // keep the current selection only if its transport matches the new mode
     var keep = root.selectedSerial && (root.isNetSerial(root.selectedSerial) === wantWifi)
@@ -485,9 +656,11 @@ Panel {
       root.pairQrRows = []
       root.needsPairing = false
       root.mode = "wifi"
-      if (s.ip) { root.wifiIp = s.ip; if (ipField) ipField.text = s.ip }
-      root.selectedSerial = ""
+      if (s.ip) root.wifiIp = s.ip
+      root.selectedSerial = s.serial || ""
+      root.freshSerial = root.selectedSerial
       root.refreshDevices()
+      root.refreshNet()
       root.refreshStatus()
     } else {
       root.pairState = ""
@@ -571,6 +744,21 @@ Panel {
   }
 
   Process {
+    id: netProc
+    command: [root.scriptPath, "netlist"]
+    stdout: StdioCollector { onStreamFinished: root.applyNet(this.text) }
+  }
+
+  Process {
+    id: netConnectProc
+    stdout: StdioCollector { onStreamFinished: root.applyNetConnect(this.text) }
+    // Safety net: a failing helper may exit without usable stdout.
+    onExited: Qt.callLater(function() {
+      if (!netConnectProc.running && root.busyEndpoint !== "") { root.busyEndpoint = ""; root.netError = "Could not connect" }
+    })
+  }
+
+  Process {
     id: cfgProc
     command: [root.scriptPath, "config", "dump"]
     stdout: StdioCollector { onStreamFinished: root.parseConfig(this.text) }
@@ -622,7 +810,10 @@ Panel {
     interval: 3000
     repeat: true
     running: root.opened
-    onTriggered: { root.refreshStatus(); root.refreshDevices(); root.refreshToggles() }
+    onTriggered: {
+      root.refreshStatus(); root.refreshDevices(); root.refreshToggles()
+      if (root.mode === "wifi") root.refreshNet()
+    }
   }
 
   Timer {
@@ -808,6 +999,515 @@ Panel {
                 font.pixelSize: Style.font.caption
                 textFormat: Text.PlainText
                 horizontalAlignment: Text.AlignRight
+              }
+            }
+          }
+        }
+
+        // ── CONNECTION ──────────────────────────────────────────────
+        PanelSectionHeader {
+          text: "CONNECTION"
+          foreground: root.fg()
+          fontFamily: Style.font.family
+        }
+
+        // Transport segmented pill with sliding cursor
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+          Item {
+            id: modePill
+            width: Style.space(150)
+            height: usbPillText.implicitHeight + Style.space(14)
+
+            Rectangle {
+              anchors.fill: parent
+              radius: height / 2
+              color: Util.alpha(root.fg(), 0.08)
+              border.color: Util.alpha(root.fg(), 0.16)
+              border.width: 1
+            }
+            Rectangle {
+              width: parent.width / 2 - Style.space(8)
+              height: parent.height - Style.space(8)
+              x: root.mode === "wifi" ? parent.width / 2 + Style.space(4) : Style.space(4)
+              y: Style.space(4)
+              radius: height / 2
+              color: Util.alpha(root.fg(), 0.22)
+              Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            }
+            Row {
+              anchors.fill: parent
+              Text {
+                id: usbPillText
+                width: parent.width / 2
+                height: parent.height
+                text: "USB"
+                color: root.fg()
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                font.bold: root.mode === "usb"
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                textFormat: Text.PlainText
+              }
+              Text {
+                width: parent.width / 2
+                height: parent.height
+                text: "WiFi"
+                color: root.fg()
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                font.bold: root.mode === "wifi"
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                textFormat: Text.PlainText
+              }
+            }
+            Row {
+              anchors.fill: parent
+              Item {
+                width: parent.width / 2
+                height: parent.height
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.setMode("usb")
+                }
+              }
+              Item {
+                width: parent.width / 2
+                height: parent.height
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.setMode("wifi")
+                }
+              }
+            }
+          }
+            Item {
+              width: parent.width - modePill.width - parent.spacing
+              height: modePill.height
+              anchors.verticalCenter: parent.verticalCenter
+              Button {
+                id: netBtn
+                anchors.fill: parent
+                visible: root.mode === "wifi"
+                leftAlign: true
+                rightPadding: horizontalPadding + netCount.width + Style.space(8)
+                text: root.netButtonText()
+                tooltipText: "Devices on the network — click to choose"
+                bordered: true
+                selected: root.netOpen
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                verticalPadding: Style.spacing.xs
+                onClicked: { root.netOpen = !root.netOpen; if (root.netOpen) root.refreshNet() }
+              }
+              // Number of devices on the network, at the right edge of the button.
+              Text {
+                id: netCount
+                visible: netBtn.visible && root.netJson !== ""
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "(" + root.netDevices.length + ")"
+                color: root.fg()
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                textFormat: Text.PlainText
+              }
+              Button {
+                anchors.fill: parent
+                visible: root.mode === "usb"
+                text: root.selectedSerial !== "" ? root.selectedDeviceLabel() : "No USB device"
+                tooltipText: "Active USB device — click to switch"
+                bordered: true
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                verticalPadding: Style.spacing.xs
+                opacity: root.selectedSerial !== "" ? 1.0 : 0.55
+                onClicked: root.cycleDevice()
+              }
+            }
+        }
+
+
+        // Network devices: connected ones and everything advertised. Tap to
+        // make one active, connecting to it first when needed.
+        Column {
+          visible: root.mode === "wifi" && root.netOpen
+          width: parent.width
+          spacing: Style.space(4)
+
+          Repeater {
+            model: root.netDevices
+            Rectangle {
+              id: netRow
+              required property var modelData
+              readonly property bool active: modelData.connected && modelData.serial !== "" && modelData.serial === root.selectedSerial
+              width: parent ? parent.width : 0
+              height: netName.implicitHeight + Style.space(14)
+              radius: Style.cornerRadius
+              color: active ? Util.alpha(root.fg(), 0.14)
+                : (netHover.containsMouse ? Util.alpha(root.fg(), 0.09) : Util.alpha(root.fg(), 0.04))
+              border.color: Util.alpha(root.fg(), active ? 0.4 : 0.14)
+              border.width: 1
+
+              Rectangle {
+                id: netDot
+                x: Style.space(10)
+                width: Style.space(10)
+                height: width
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: netRow.active ? "#30a46c" : "transparent"
+                border.color: netRow.modelData.connected ? "#30a46c" : Util.alpha(root.fg(), 0.5)
+                border.width: 2
+              }
+              Text {
+                id: netName
+                anchors.left: netDot.right
+                anchors.leftMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width * 0.32
+                text: root.netLabel(netRow.modelData)
+                color: root.fg()
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                font.bold: netRow.active
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+              }
+              Text {
+                id: netState
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.netStateText(netRow.modelData)
+                color: Util.alpha(root.fg(), netRow.modelData.connected ? 0.85 : 0.6)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                textFormat: Text.PlainText
+              }
+              Text {
+                anchors.left: netName.right
+                anchors.leftMargin: Style.space(8)
+                anchors.right: netState.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: netRow.modelData.endpoint
+                color: Util.alpha(root.fg(), 0.7)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+              }
+              MouseArea {
+                id: netHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.pickNet(netRow.modelData)
+              }
+            }
+          }
+
+          Text {
+            visible: root.netJson !== "" && root.netDevices.length === 0 && !root.needsPairing
+            width: parent.width
+            text: "No devices found on the network. Switch on Wireless debugging on the device, or enter its address below."
+            color: Util.alpha(root.fg(), 0.6)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            visible: root.netError !== ""
+            width: parent.width
+            text: root.netError
+            color: "#e5484d"
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+          }
+
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+            TextField {
+              id: addrField
+              width: parent.width - addrGo.width - pairBtn.width - parent.spacing * 2
+              foreground: root.fg()
+              placeholderText: "Other address: IP or IP:port"
+              onAccepted: root.connectAddress(text)
+            }
+            Button {
+              id: addrGo
+              text: "Connect"
+              tooltipText: "Connect to this address"
+              bordered: true
+              foreground: root.fg()
+              background: "transparent"
+              fontSize: Style.font.bodySmall
+              onClicked: root.connectAddress(addrField.text)
+            }
+            Button {
+              id: pairBtn
+              text: "Pair device…"
+              tooltipText: "Pair over Wireless debugging (QR code or pairing code)"
+              bordered: true
+              selected: root.pairOpen || root.needsPairing
+              foreground: root.fg()
+              background: "transparent"
+              fontSize: Style.font.bodySmall
+              onClicked: root.pairOpen ? root.closePair() : root.openPair()
+            }
+          }
+        }
+
+        Text {
+          visible: root.devices.count === 0 && root.connected === "none" && !root.pairOpen
+            && (root.mode === "usb" || root.needsPairing)
+          width: parent.width
+          text: root.needsPairing
+            ? "The device is on the network but does not trust this computer (any more). Open the device list and click Pair device… to set it up."
+            : "No device detected — plug the phone in over USB, or switch to WiFi to see devices on the network."
+          color: Util.alpha(root.fg(), 0.6)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+        }
+
+        // ── PAIR PHONE (guided Wireless debugging pairing) ─────────────
+        Item {
+          width: parent.width
+          height: root.pairOpen ? pairCard.height : 0
+          visible: height > 0
+          clip: true
+          Behavior on height { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+
+          Rectangle {
+            id: pairCard
+            width: parent.width
+            height: pairCol.implicitHeight + Style.space(24)
+            color: Util.alpha(root.fg(), 0.06)
+            radius: Style.cornerRadius
+            border.color: Util.alpha(root.fg(), 0.18)
+            border.width: 1
+
+            Column {
+              id: pairCol
+              x: Style.space(12)
+              y: Style.space(12)
+              width: parent.width - Style.space(24)
+              spacing: Style.space(8)
+
+              Item {
+                width: parent.width
+                height: pairClose.height
+                PanelSectionHeader {
+                  text: "PAIR PHONE"
+                  foreground: root.fg()
+                  fontFamily: Style.font.family
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                PanelActionButton {
+                  id: pairClose
+                  anchors.right: parent.right
+                  iconText: ""
+                  tooltipText: "Close"
+                  fontFamily: root.iconFont
+                  foreground: root.fg()
+                  size: Style.space(24)
+                  onClicked: root.closePair()
+                }
+              }
+
+              // Step 1 — switch Wireless debugging on
+              GuideStep {
+                visible: root.pairState !== "done"
+                number: "1"
+                text: "On the phone open Settings → System → Developer options → Wireless debugging and switch it on."
+              }
+              GuideNote {
+                visible: root.pairState !== "done"
+                text: "No Developer options? Settings → About phone, then tap Build number seven times. The phone must be on the same Wi-Fi as this computer."
+              }
+              GuideStatus {
+                visible: root.pairState !== "done"
+                ok: root.foundConnect.length + root.foundPairing.length > 0
+                warn: !ok && (root.mdnsKind === "none" || root.discoverMisses >= 5)
+                text: ok
+                  ? "Phone found on the network (" + root.endpointHost((root.foundConnect[0] || root.foundPairing[0]).endpoint) + ")"
+                  : (root.mdnsKind === "none"
+                    ? "This computer cannot look for phones (adb has no mDNS and avahi is missing). Use the pairing code and type the address shown on the phone."
+                    : (root.discoverMisses >= 5
+                      ? "No phone found yet. Check Wireless debugging is on and both devices share a Wi-Fi network; guest networks usually block discovery."
+                      : "Looking for the phone…"))
+              }
+
+              // Step 2 — choose how to pair
+              GuideStep {
+                visible: root.pairState !== "done"
+                number: "2"
+                text: "Choose how to pair:"
+              }
+              Row {
+                visible: root.pairState !== "done"
+                width: parent.width
+                spacing: Style.space(8)
+                Button {
+                  width: (parent.width - parent.spacing) / 2
+                  text: "Scan QR code"
+                  tooltipText: root.hasQrencode ? "Show a QR code for the phone to scan" : "Needs the qrencode package"
+                  bordered: true
+                  selected: root.pairMethod === "qr"
+                  opacity: root.hasQrencode ? 1.0 : 0.45
+                  foreground: root.fg()
+                  background: "transparent"
+                  fontSize: Style.font.bodySmall
+                  onClicked: if (root.hasQrencode) root.startPairQr()
+                }
+                Button {
+                  width: (parent.width - parent.spacing) / 2
+                  text: "Enter pairing code"
+                  tooltipText: "Type the six-digit code shown on the phone"
+                  bordered: true
+                  selected: root.pairMethod === "code"
+                  foreground: root.fg()
+                  background: "transparent"
+                  fontSize: Style.font.bodySmall
+                  onClicked: { root.startPairCode(); pairCodeField.text = ""; pairCodeField.forceActiveFocus() }
+                }
+              }
+
+              // QR code
+              GuideNote {
+                visible: root.pairMethod === "qr" && root.pairState !== "done"
+                text: "On the Wireless debugging screen tap “Pair device with QR code” and point the camera at this code."
+              }
+              // Every module is an integer-sized rectangle so the code stays
+              // crisp; the quiet zone is part of the matrix.
+              Rectangle {
+                id: pairQrCanvas
+                readonly property int moduleSize: root.pairQrSize > 0
+                  ? Math.max(3, Math.floor(Style.space(220) / root.pairQrSize)) : 0
+                visible: root.pairMethod === "qr" && root.pairQrSize > 0 && root.pairState !== "done"
+                width: root.pairQrSize * moduleSize
+                height: width
+                color: "white"
+                radius: Style.cornerRadius
+                anchors.horizontalCenter: parent.horizontalCenter
+                Grid {
+                  anchors.fill: parent
+                  columns: root.pairQrSize
+                  LayoutMirroring.enabled: false
+                  Repeater {
+                    model: root.pairQrSize * root.pairQrSize
+                    Rectangle {
+                      required property int index
+                      width: pairQrCanvas.moduleSize
+                      height: pairQrCanvas.moduleSize
+                      color: String(root.pairQrRows[Math.floor(index / root.pairQrSize)] || "").charAt(index % root.pairQrSize) === "1" ? "#111111" : "transparent"
+                    }
+                  }
+                }
+              }
+              GuideStatus {
+                visible: root.pairMethod === "qr" && root.pairState !== "done" && root.pairState !== ""
+                warn: root.pairState === "timeout"
+                text: root.pairState === "pairing" ? "The phone scanned it — pairing…"
+                  : (root.pairState === "timeout" ? "Nobody scanned the code within two minutes."
+                    : "Waiting for the phone to scan…")
+              }
+              Button {
+                visible: root.pairMethod === "qr" && root.pairState === "timeout"
+                text: "Show a new code"
+                bordered: true
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                onClicked: root.startPairQr()
+              }
+
+              // Pairing code
+              GuideNote {
+                visible: root.pairMethod === "code" && root.pairState !== "done"
+                text: "On the Wireless debugging screen tap “Pair device with pairing code” and keep that screen open."
+              }
+              GuideStatus {
+                visible: root.pairMethod === "code" && root.pairState !== "done"
+                ok: root.foundPairing.length > 0
+                text: ok ? "Pairing screen found (" + root.foundPairing[0].endpoint + ")"
+                  : "Waiting for the phone's pairing screen… or type its “IP address & Port” below."
+              }
+              TextField {
+                visible: root.pairMethod === "code" && root.pairState !== "done" && root.foundPairing.length === 0
+                width: parent.width
+                foreground: root.fg()
+                placeholderText: "IP address & Port from the phone, e.g. 192.168.1.20:37123"
+                text: root.pairManualEndpoint
+                onTextChanged: root.pairManualEndpoint = text
+              }
+              Row {
+                visible: root.pairMethod === "code" && root.pairState !== "done"
+                width: parent.width
+                spacing: Style.space(8)
+                TextField {
+                  id: pairCodeField
+                  width: parent.width - pairGo.width - parent.spacing
+                  foreground: root.fg()
+                  placeholderText: "Six-digit code"
+                  maximumLength: 8
+                  inputMethodHints: Qt.ImhDigitsOnly
+                  onAccepted: root.submitPairCode(text)
+                }
+                Button {
+                  id: pairGo
+                  text: root.pairState === "pairing" ? "Pairing…" : "Pair"
+                  bordered: true
+                  opacity: root.pairState === "pairing" ? 0.55 : 1.0
+                  foreground: root.fg()
+                  background: "transparent"
+                  fontSize: Style.font.bodySmall
+                  onClicked: root.submitPairCode(pairCodeField.text)
+                }
+              }
+
+              GuideStatus {
+                visible: root.pairError !== "" && root.pairState !== "done"
+                warn: true
+                text: root.pairError
+              }
+
+              // Step 3 — done
+              GuideStatus {
+                visible: root.pairState === "done"
+                ok: root.pairError === ""
+                warn: root.pairError !== ""
+                text: root.pairError === "" ? "Paired and connected." : root.pairError
+              }
+              GuideNote {
+                visible: root.pairState === "done"
+                text: "Tip: in Developer options switch on “Disable adb authorization timeout”. Otherwise the phone forgets this computer after a week without a connection. Android also turns Wireless debugging off after a reboot or when it leaves this Wi-Fi."
+              }
+              Button {
+                visible: root.pairState === "done"
+                text: "Done"
+                bordered: true
+                foreground: root.fg()
+                background: "transparent"
+                fontSize: Style.font.bodySmall
+                onClicked: root.closePair()
               }
             }
           }
@@ -1264,383 +1964,6 @@ Panel {
             }
           }
         }
-
-        // ── CONNECTION ──────────────────────────────────────────────
-        PanelSeparator { foreground: root.fg() }
-        PanelSectionHeader {
-          text: "CONNECTION"
-          foreground: root.fg()
-          fontFamily: Style.font.family
-        }
-
-        // Transport segmented pill with sliding cursor
-        Row {
-          width: parent.width
-          spacing: Style.space(8)
-          Item {
-            id: modePill
-            width: Style.space(150)
-            height: usbPillText.implicitHeight + Style.space(14)
-
-            Rectangle {
-              anchors.fill: parent
-              radius: height / 2
-              color: Util.alpha(root.fg(), 0.08)
-              border.color: Util.alpha(root.fg(), 0.16)
-              border.width: 1
-            }
-            Rectangle {
-              width: parent.width / 2 - Style.space(8)
-              height: parent.height - Style.space(8)
-              x: root.mode === "wifi" ? parent.width / 2 + Style.space(4) : Style.space(4)
-              y: Style.space(4)
-              radius: height / 2
-              color: Util.alpha(root.fg(), 0.22)
-              Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
-            }
-            Row {
-              anchors.fill: parent
-              Text {
-                id: usbPillText
-                width: parent.width / 2
-                height: parent.height
-                text: "USB"
-                color: root.fg()
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                font.bold: root.mode === "usb"
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-                textFormat: Text.PlainText
-              }
-              Text {
-                width: parent.width / 2
-                height: parent.height
-                text: "WiFi"
-                color: root.fg()
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                font.bold: root.mode === "wifi"
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-                textFormat: Text.PlainText
-              }
-            }
-            Row {
-              anchors.fill: parent
-              Item {
-                width: parent.width / 2
-                height: parent.height
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.setMode("usb")
-                }
-              }
-              Item {
-                width: parent.width / 2
-                height: parent.height
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.setMode("wifi")
-                }
-              }
-            }
-          }
-            Item {
-              width: parent.width - modePill.width - parent.spacing
-              height: modePill.height
-              anchors.verticalCenter: parent.verticalCenter
-              Button {
-                id: pairBtn
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                visible: root.mode === "wifi"
-                text: "Pair phone…"
-                tooltipText: "Pair over Wireless debugging (QR code or pairing code)"
-                bordered: true
-                selected: root.pairOpen || root.needsPairing
-                foreground: root.fg()
-                background: "transparent"
-                fontSize: Style.font.bodySmall
-                verticalPadding: Style.spacing.xs
-                onClicked: root.pairOpen ? root.closePair() : root.openPair()
-              }
-              TextField {
-                id: ipField
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                anchors.right: pairBtn.left
-                anchors.rightMargin: Style.space(8)
-                visible: root.mode === "wifi"
-                foreground: root.fg()
-                placeholderText: "192.168.1.x"
-                text: root.wifiIp
-                onTextChanged: root.wifiIp = text
-                onAccepted: root.saveConfig()
-                onEditingFinished: root.saveConfig()
-              }
-              Button {
-                anchors.fill: parent
-                visible: root.mode === "usb"
-                text: root.selectedSerial !== "" ? root.selectedDeviceLabel() : "No USB device"
-                tooltipText: "Active USB device — click to switch"
-                bordered: true
-                foreground: root.fg()
-                background: "transparent"
-                fontSize: Style.font.bodySmall
-                verticalPadding: Style.spacing.xs
-                opacity: root.selectedSerial !== "" ? 1.0 : 0.55
-                onClicked: root.cycleDevice()
-              }
-            }
-        }
-
-
-        // Device picker (chips wrap; selecting one aligns the mode)
-
-        Text {
-          visible: root.devices.count === 0 && root.connected === "none" && !root.pairOpen
-          width: parent.width
-          text: root.needsPairing
-            ? "The phone is on the network but does not trust this computer (any more). Click Pair phone… to set it up."
-            : "No device detected — plug the phone in over USB, or switch to WiFi and click Pair phone…"
-          color: Util.alpha(root.fg(), 0.6)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          textFormat: Text.PlainText
-          wrapMode: Text.WordWrap
-        }
-
-        // ── PAIR PHONE (guided Wireless debugging pairing) ─────────────
-        Item {
-          width: parent.width
-          height: root.pairOpen ? pairCard.height : 0
-          visible: height > 0
-          clip: true
-          Behavior on height { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
-
-          Rectangle {
-            id: pairCard
-            width: parent.width
-            height: pairCol.implicitHeight + Style.space(24)
-            color: Util.alpha(root.fg(), 0.06)
-            radius: Style.cornerRadius
-            border.color: Util.alpha(root.fg(), 0.18)
-            border.width: 1
-
-            Column {
-              id: pairCol
-              x: Style.space(12)
-              y: Style.space(12)
-              width: parent.width - Style.space(24)
-              spacing: Style.space(8)
-
-              Item {
-                width: parent.width
-                height: pairClose.height
-                PanelSectionHeader {
-                  text: "PAIR PHONE"
-                  foreground: root.fg()
-                  fontFamily: Style.font.family
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-                PanelActionButton {
-                  id: pairClose
-                  anchors.right: parent.right
-                  iconText: ""
-                  tooltipText: "Close"
-                  fontFamily: root.iconFont
-                  foreground: root.fg()
-                  size: Style.space(24)
-                  onClicked: root.closePair()
-                }
-              }
-
-              // Step 1 — switch Wireless debugging on
-              GuideStep {
-                visible: root.pairState !== "done"
-                number: "1"
-                text: "On the phone open Settings → System → Developer options → Wireless debugging and switch it on."
-              }
-              GuideNote {
-                visible: root.pairState !== "done"
-                text: "No Developer options? Settings → About phone, then tap Build number seven times. The phone must be on the same Wi-Fi as this computer."
-              }
-              GuideStatus {
-                visible: root.pairState !== "done"
-                ok: root.foundConnect.length + root.foundPairing.length > 0
-                warn: !ok && (root.mdnsKind === "none" || root.discoverMisses >= 5)
-                text: ok
-                  ? "Phone found on the network (" + root.endpointHost((root.foundConnect[0] || root.foundPairing[0]).endpoint) + ")"
-                  : (root.mdnsKind === "none"
-                    ? "This computer cannot look for phones (adb has no mDNS and avahi is missing). Use the pairing code and type the address shown on the phone."
-                    : (root.discoverMisses >= 5
-                      ? "No phone found yet. Check Wireless debugging is on and both devices share a Wi-Fi network; guest networks usually block discovery."
-                      : "Looking for the phone…"))
-              }
-
-              // Step 2 — choose how to pair
-              GuideStep {
-                visible: root.pairState !== "done"
-                number: "2"
-                text: "Choose how to pair:"
-              }
-              Row {
-                visible: root.pairState !== "done"
-                width: parent.width
-                spacing: Style.space(8)
-                Button {
-                  width: (parent.width - parent.spacing) / 2
-                  text: "Scan QR code"
-                  tooltipText: root.hasQrencode ? "Show a QR code for the phone to scan" : "Needs the qrencode package"
-                  bordered: true
-                  selected: root.pairMethod === "qr"
-                  opacity: root.hasQrencode ? 1.0 : 0.45
-                  foreground: root.fg()
-                  background: "transparent"
-                  fontSize: Style.font.bodySmall
-                  onClicked: if (root.hasQrencode) root.startPairQr()
-                }
-                Button {
-                  width: (parent.width - parent.spacing) / 2
-                  text: "Enter pairing code"
-                  tooltipText: "Type the six-digit code shown on the phone"
-                  bordered: true
-                  selected: root.pairMethod === "code"
-                  foreground: root.fg()
-                  background: "transparent"
-                  fontSize: Style.font.bodySmall
-                  onClicked: { root.startPairCode(); pairCodeField.text = ""; pairCodeField.forceActiveFocus() }
-                }
-              }
-
-              // QR code
-              GuideNote {
-                visible: root.pairMethod === "qr" && root.pairState !== "done"
-                text: "On the Wireless debugging screen tap “Pair device with QR code” and point the camera at this code."
-              }
-              // Every module is an integer-sized rectangle so the code stays
-              // crisp; the quiet zone is part of the matrix.
-              Rectangle {
-                id: pairQrCanvas
-                readonly property int moduleSize: root.pairQrSize > 0
-                  ? Math.max(3, Math.floor(Style.space(220) / root.pairQrSize)) : 0
-                visible: root.pairMethod === "qr" && root.pairQrSize > 0 && root.pairState !== "done"
-                width: root.pairQrSize * moduleSize
-                height: width
-                color: "white"
-                radius: Style.cornerRadius
-                anchors.horizontalCenter: parent.horizontalCenter
-                Grid {
-                  anchors.fill: parent
-                  columns: root.pairQrSize
-                  LayoutMirroring.enabled: false
-                  Repeater {
-                    model: root.pairQrSize * root.pairQrSize
-                    Rectangle {
-                      required property int index
-                      width: pairQrCanvas.moduleSize
-                      height: pairQrCanvas.moduleSize
-                      color: String(root.pairQrRows[Math.floor(index / root.pairQrSize)] || "").charAt(index % root.pairQrSize) === "1" ? "#111111" : "transparent"
-                    }
-                  }
-                }
-              }
-              GuideStatus {
-                visible: root.pairMethod === "qr" && root.pairState !== "done" && root.pairState !== ""
-                warn: root.pairState === "timeout"
-                text: root.pairState === "pairing" ? "The phone scanned it — pairing…"
-                  : (root.pairState === "timeout" ? "Nobody scanned the code within two minutes."
-                    : "Waiting for the phone to scan…")
-              }
-              Button {
-                visible: root.pairMethod === "qr" && root.pairState === "timeout"
-                text: "Show a new code"
-                bordered: true
-                foreground: root.fg()
-                background: "transparent"
-                fontSize: Style.font.bodySmall
-                onClicked: root.startPairQr()
-              }
-
-              // Pairing code
-              GuideNote {
-                visible: root.pairMethod === "code" && root.pairState !== "done"
-                text: "On the Wireless debugging screen tap “Pair device with pairing code” and keep that screen open."
-              }
-              GuideStatus {
-                visible: root.pairMethod === "code" && root.pairState !== "done"
-                ok: root.foundPairing.length > 0
-                text: ok ? "Pairing screen found (" + root.foundPairing[0].endpoint + ")"
-                  : "Waiting for the phone's pairing screen… or type its “IP address & Port” below."
-              }
-              TextField {
-                visible: root.pairMethod === "code" && root.pairState !== "done" && root.foundPairing.length === 0
-                width: parent.width
-                foreground: root.fg()
-                placeholderText: "IP address & Port from the phone, e.g. 192.168.1.20:37123"
-                text: root.pairManualEndpoint
-                onTextChanged: root.pairManualEndpoint = text
-              }
-              Row {
-                visible: root.pairMethod === "code" && root.pairState !== "done"
-                width: parent.width
-                spacing: Style.space(8)
-                TextField {
-                  id: pairCodeField
-                  width: parent.width - pairGo.width - parent.spacing
-                  foreground: root.fg()
-                  placeholderText: "Six-digit code"
-                  maximumLength: 8
-                  inputMethodHints: Qt.ImhDigitsOnly
-                  onAccepted: root.submitPairCode(text)
-                }
-                Button {
-                  id: pairGo
-                  text: root.pairState === "pairing" ? "Pairing…" : "Pair"
-                  bordered: true
-                  opacity: root.pairState === "pairing" ? 0.55 : 1.0
-                  foreground: root.fg()
-                  background: "transparent"
-                  fontSize: Style.font.bodySmall
-                  onClicked: root.submitPairCode(pairCodeField.text)
-                }
-              }
-
-              GuideStatus {
-                visible: root.pairError !== "" && root.pairState !== "done"
-                warn: true
-                text: root.pairError
-              }
-
-              // Step 3 — done
-              GuideStatus {
-                visible: root.pairState === "done"
-                ok: root.pairError === ""
-                warn: root.pairError !== ""
-                text: root.pairError === "" ? "Paired and connected." : root.pairError
-              }
-              GuideNote {
-                visible: root.pairState === "done"
-                text: "Tip: in Developer options switch on “Disable adb authorization timeout”. Otherwise the phone forgets this computer after a week without a connection. Android also turns Wireless debugging off after a reboot or when it leaves this Wi-Fi."
-              }
-              Button {
-                visible: root.pairState === "done"
-                text: "Done"
-                bordered: true
-                foreground: root.fg()
-                background: "transparent"
-                fontSize: Style.font.bodySmall
-                onClicked: root.closePair()
-              }
-            }
-          }
-        }
-
 
         // ── SCREEN (primary action) ─────────────────────────────────
 

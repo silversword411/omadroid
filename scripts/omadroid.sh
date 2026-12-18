@@ -5,10 +5,14 @@
 #   status [--serial S]              -> JSON {connected, ip, model, battery}
 #   connect [--wifi] [--ip IP[:PORT]] -> JSON status (USB first, optional WiFi)
 #   wake [--serial S]                -> wake the device screen (keyevent WAKEUP)
-#   disconnect                       -> close only the scrcpy child we launched
+#   disconnect [--serial S]          -> disconnect (one network device, or all) and
+#                                       close the scrcpy child we launched
 #   preview <outfile> [--serial S]   -> write a PNG screenshot to <outfile>
 #   open [--serial S|--wifi --ip IP[:PORT]] -> launch the interactive scrcpy window
-#   devices                          -> JSON array of {serial, transport, model}
+#   devices                          -> JSON array of {serial, transport, name, host}
+#   netlist                          -> JSON array of every network device: connected
+#                                       ones plus everything advertised over mDNS
+#   connect-net IP:PORT              -> connect to one advertised/typed endpoint, JSON status
 #   save [dest]                     -> copy the current preview PNG to <dest>
 #   brightness [up|down|set N]       -> adjust screen brightness (0-255)
 #   sysinfo [--serial S]             -> JSON {ram_*, cpu_load, storage_free, ssid, rssi}
@@ -39,6 +43,9 @@ ADB_TIMEOUT=15
 IO="$SCRIPT_DIR/omadroid-io.py"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
 CONFIG_FILE="$CONFIG_DIR/omadroid.conf"
+# Model names of devices seen connected, "MDNS-ID=Model" per line, so a device
+# that is advertised but not connected can still be listed by name.
+NAMES_FILE="$CONFIG_DIR/omadroid-devices"
 
 # Per-user private runtime dir. XDG_RUNTIME_DIR is unique per user and 0700; we
 # require it and refuse to fall back to a shared location.
@@ -175,7 +182,7 @@ mdns_services() {
   local type="$1" out=""
   out=$(adbw mdns services 2>/dev/null | head -c 65536 \
     | awk -v t="$type" '$2==t {print $1, $3}')
-  if [ -z "$out" ] && command -v avahi-browse >/dev/null 2>&1; then
+  if [ -z "$out" ] && [ -z "${MDNS_ADB_ONLY:-}" ] && command -v avahi-browse >/dev/null 2>&1; then
     out=$(timeout 6 avahi-browse -rpt "$type" 2>/dev/null | head -c 65536 \
       | awk -F';' '$1=="=" && $3=="IPv4" {print $4, $8 ":" $9}' | sort -u)
   fi
@@ -217,8 +224,8 @@ emit_status_json() {
     w=$(printf '%s' "$res" | cut -d x -f1 | head -c 8)
     h=$(printf '%s' "$res" | cut -d x -f2 | head -c 8)
   fi
-  printf '{"connected":%s,"ip":%s,"model":%s,"battery":%s,"w":%s,"h":%s}' \
-    "$(jstr "$connected")" "$(jstr "$ip")" "$(jstr "$model")" "$(jstr "$battery")" "$(jstr "$w")" "$(jstr "$h")"
+  printf '{"connected":%s,"ip":%s,"serial":%s,"model":%s,"battery":%s,"w":%s,"h":%s}' \
+    "$(jstr "$connected")" "$(jstr "$ip")" "$(jstr "$dev")" "$(jstr "$model")" "$(jstr "$battery")" "$(jstr "$w")" "$(jstr "$h")"
 }
 
 cmd_status() {
@@ -305,7 +312,10 @@ cmd_wake() {
 }
 
 cmd_disconnect() {
-  adbw disconnect >/dev/null 2>&1
+  local serial; serial=$(coerce_serial "$(take_serial "$@")")
+  # One network device when asked for it; otherwise every network device.
+  if [ -n "$serial" ] && is_net_serial "$serial"; then adbw disconnect "$serial" >/dev/null 2>&1
+  else adbw disconnect >/dev/null 2>&1; fi
   if [ -f "$SCRCPY_PID_FILE" ]; then
     local pid
     pid=$(io_read "$SCRCPY_PID_FILE" 32 2>/dev/null | tr -d ' \n' | grep -E '^[0-9]+$')
@@ -418,28 +428,173 @@ cmd_open() {
   exit 1
 }
 
-cmd_devices() {
-  adbw start-server >/dev/null 2>&1
-  local raw out="[" first=1 line serial transport model host
+# Connected devices, one per line: SERIAL|TRANSPORT|MODEL|HOST (HOST only for
+# network devices). TRANSPORT is usb, wifi, or dup for the second listing of a
+# phone that is already there as ip:port.
+device_lines() {
+  local raw line serial transport model host
   raw=$(adbw devices -l 2>/dev/null | head -c 65536 | awk 'NR>1 && $2=="device"')
   while read -r line; do
     [ -z "$line" ] && continue
     serial=$(printf '%s' "$line" | awk '{print $1}')
     valid_serial "$serial" || continue
-    transport="usb"; is_net_serial "$serial" && transport="wifi"
-    # The same phone can be listed twice: once as ip:port and once under its
-    # mDNS service name. Keep the ip:port entry.
-    case "$serial" in *._tcp)
+    transport="usb"; host=""
+    if is_net_serial "$serial"; then
+      transport="wifi"
       host=$(net_host "$serial")
-      [ -n "$host" ] && awk -v h="$host" 'index($1, h ":")==1 {f=1} END {exit !f}' <<< "$raw" && continue ;;
-    esac
-    model=$(printf '%s' "$line" | grep -oE 'model:[^ ]+' | head -1 | sed 's/model://')
+      # The same phone can be listed twice: once as ip:port and once under its
+      # mDNS service name. Keep the ip:port entry.
+      case "$serial" in *._tcp)
+        [ -n "$host" ] && awk -v h="$host" 'index($1, h ":")==1 {f=1} END {exit !f}' <<< "$raw" && transport="dup" ;;
+      esac
+    fi
+    model=$(printf '%s' "$line" | grep -oE 'model:[^ ]+' | head -1 | sed 's/model://' | tr -cd 'A-Za-z0-9._-' | head -c 64)
+    printf '%s|%s|%s|%s\n' "$serial" "$transport" "$model" "$host"
+  done <<< "$raw"
+}
+
+cmd_devices() {
+  adbw start-server >/dev/null 2>&1
+  local out="[" first=1 serial transport model host
+  while IFS='|' read -r serial transport model host; do
+    [ -z "$serial" ] || [ "$transport" = "dup" ] && continue
     [ "$first" -eq 0 ] && out="$out,"
     first=0
-    out="$out{\"serial\":$(jstr "$serial"),\"transport\":$(jstr "$transport"),\"name\":$(jstr "$model")}"
-  done <<< "$raw"
-  out="$out]"
-  printf '%s' "$out"
+    out="$out{\"serial\":$(jstr "$serial"),\"transport\":$(jstr "$transport"),\"name\":$(jstr "$model"),\"host\":$(jstr "$host")}"
+  done < <(device_lines)
+  printf '%s]' "$out"
+}
+
+# ── network device list ──────────────────────────────────────────────────────
+# mDNS instance name -> the device's own serial: "adb-SERIAL-xxxxxx" for
+# Wireless debugging, "adb-SERIAL" for the classic plain-TCP service.
+mdns_id() {
+  local id="${1#adb-}"
+  [ "$2" = "tls" ] && id="${id%-*}"
+  printf '%s' "$id"
+}
+known_name() {
+  [ -n "$2" ] && awk -F= -v k="$2" '$1==k {print $2; exit}' <<< "$1"
+}
+
+# Every network device worth showing: the ones adb is connected to, plus every
+# advertisement on the network — Wireless debugging (_adb-tls-connect._tcp, TLS)
+# and classic adb over TCP (_adb._tcp, unencrypted). Nothing is filtered out.
+#   {serial, endpoint, host, name, connected, secure}
+# serial is empty for a device that is only advertised.
+cmd_netlist() {
+  adbw start-server >/dev/null 2>&1
+  local tls plain names newnames out="[" first=1
+  local serial transport model host ep secure name id mname
+  # This runs every few seconds while the panel is open. When adb's own mDNS
+  # works, an empty answer means "nothing advertised" (connected phones go
+  # quiet), so do not spend avahi's multi-second browse on it.
+  local MDNS_ADB_ONLY=""
+  adbw mdns check 2>/dev/null | head -c 4096 | grep -qi 'mdns daemon version' && MDNS_ADB_ONLY=1
+  tls=$(mdns_services _adb-tls-connect._tcp)
+  plain=$(mdns_services _adb._tcp)
+  names=$(io_read "$NAMES_FILE" 65536 2>/dev/null | grep -E '^[A-Za-z0-9._-]{1,64}=[A-Za-z0-9._-]{1,64}$' || true)
+  newnames="$names"
+  local hosts=" " eps=" " lines
+  lines=$(device_lines)
+
+  while IFS='|' read -r serial transport model host; do
+    [ "$transport" = "wifi" ] || continue
+    ep="$serial"; secure="true"; id=""
+    case "$serial" in
+      *._tcp)
+        mname="${serial%%._*}"
+        case "$serial" in
+          *._adb._tcp) secure="false"; id=$(mdns_id "$mname" plain)
+                       ep=$(awk -v n="$mname" '$1==n {print $2; exit}' <<< "$plain") ;;
+          *)           id=$(mdns_id "$mname" tls)
+                       ep=$(awk -v n="$mname" '$1==n {print $2; exit}' <<< "$tls") ;;
+        esac
+        [ -z "$ep" ] && ep="$host" ;;
+      *)
+        mname=$(awk -v e="$serial" '$2==e {print $1; exit}' <<< "$tls")
+        if [ -n "$mname" ]; then id=$(mdns_id "$mname" tls)
+        else
+          mname=$(awk -v e="$serial" '$2==e {print $1; exit}' <<< "$plain")
+          if [ -n "$mname" ]; then secure="false"; id=$(mdns_id "$mname" plain)
+          elif [ "${serial##*:}" = "$ADB_PORT" ]; then secure="false"; fi
+        fi
+        # mDNS goes quiet for a connected phone; its second listing still
+        # carries the name, and failing that the phone knows its own serial.
+        [ -z "$id" ] && id=$(awk -F'|' -v h="$host" '$2=="dup" && $4==h {sub(/\._.*/, "", $1); sub(/^adb-/, "", $1); sub(/-[^-]*$/, "", $1); print $1; exit}' <<< "$lines")
+        [ -z "$id" ] && id=$(adbw -s "$serial" shell getprop ro.serialno 2>/dev/null </dev/null | head -c 128 | tr -cd 'A-Za-z0-9._-' | head -c 64) ;;
+    esac
+    if [ -n "$id" ] && [ -n "$model" ] && [ "$(known_name "$newnames" "$id")" != "$model" ]; then
+      newnames=$(printf '%s\n%s=%s' "$(grep -v -E "^${id//./\\.}=" <<< "$newnames")" "$id" "$model" | grep -v '^$')
+    fi
+    name="$model"; [ -z "$name" ] && name="${id:-$serial}"
+    [ -n "$host" ] && [ "$secure" = "true" ] && hosts="$hosts$host "
+    eps="$eps$ep "
+    [ "$first" -eq 0 ] && out="$out,"
+    first=0
+    out="$out{\"serial\":$(jstr "$serial"),\"endpoint\":$(jstr "$ep"),\"host\":$(jstr "$host"),\"name\":$(jstr "$name"),\"connected\":true,\"secure\":$secure}"
+  done <<< "$lines"
+
+  local kind list
+  for kind in tls plain; do
+    list="$tls"; secure="true"
+    [ "$kind" = "plain" ] && { list="$plain"; secure="false"; }
+    while read -r mname ep; do
+      [ -z "$mname" ] && continue
+      host="${ep%:*}"
+      case "$eps" in *" $ep "*) continue ;; esac
+      # A connected Wireless debugging device re-advertises under the same host.
+      [ "$kind" = "tls" ] && case "$hosts" in *" $host "*) continue ;; esac
+      id=$(mdns_id "$mname" "$kind")
+      name=$(known_name "$newnames" "$id"); [ -z "$name" ] && name="$id"
+      eps="$eps$ep "
+      [ "$first" -eq 0 ] && out="$out,"
+      first=0
+      out="$out{\"serial\":\"\",\"endpoint\":$(jstr "$ep"),\"host\":$(jstr "$host"),\"name\":$(jstr "$name"),\"connected\":false,\"secure\":$secure}"
+    done <<< "$list"
+  done
+
+  if [ "$newnames" != "$names" ]; then
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$newnames" | tail -n 200 | io_write "$NAMES_FILE"
+  fi
+  printf '%s]' "$out"
+}
+
+# connect-net IP:PORT — connect to exactly this endpoint (a row of the network
+# list, or a typed address with a port). Never touches USB and never opens a
+# port on the device. Prints the status JSON plus saved_ip (what was remembered
+# as the WiFi device), or connected:none with an error.
+cmd_connect_net() {
+  local ep="${1:-}" host out state="" tlsep save
+  valid_ip "$ep" && case "$ep" in *:*) true ;; *) false ;; esac \
+    || { printf '%s' '{"connected":"none","error":"Address must be ip:port"}'; return; }
+  adbw start-server >/dev/null 2>&1
+  host="${ep%%:*}"
+  tlsep=$(tls_endpoint_at "$host")
+  out=$(adbw connect "$ep" 2>&1 | head -c 4096)
+  if grep -qi 'connected to' <<< "$out"; then
+    for _ in 1 2 3 4 5 6; do
+      state=$(adbw devices 2>/dev/null | head -c 65536 | awk -v e="$ep" '$1==e {print $2; exit}')
+      [ "$state" = "device" ] && break
+      sleep 0.5
+    done
+  fi
+  if [ "$state" = "device" ]; then
+    save="$ep"; [ "$tlsep" = "$ep" ] && save="$host"
+    cfg_set wifi_ip "$save"
+    cfg_set mode wifi
+    out=$(cmd_status --serial "$ep")
+    printf '{"saved_ip":%s,%s' "$(jstr "$save")" "${out#\{}"
+    return
+  fi
+  if [ "$state" = "unauthorized" ]; then
+    printf '%s' '{"connected":"none","error":"Accept the “Allow USB debugging?” prompt on the device, then try again"}'
+  elif [ "$tlsep" = "$ep" ]; then
+    printf '%s' '{"connected":"none","needs_pairing":true,"error":"Device found but not paired"}'
+  else
+    printf '%s' '{"connected":"none","error":"Could not connect"}'
+  fi
 }
 
 # ── Wireless debugging pairing (Android 11+) ─────────────────────────────────
@@ -702,10 +857,12 @@ case "${1:-status}" in
   status)     shift; cmd_status "$@" ;;
   connect)    shift; cmd_connect "$@" ;;
   wake)       shift; cmd_wake "$@" ;;
-  disconnect) cmd_disconnect ;;
+  disconnect) shift; cmd_disconnect "$@" ;;
   open)       shift; cmd_open "$@" ;;
   preview)    shift; cmd_preview "$@" ;;
   devices)    cmd_devices ;;
+  netlist)    cmd_netlist ;;
+  connect-net) shift; cmd_connect_net "$@" ;;
   input)      shift; cmd_input "$@" ;;
   swipe)      shift; cmd_swipe "$@" ;;
   save)       shift; cmd_save "$@" ;;
